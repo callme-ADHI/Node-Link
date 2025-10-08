@@ -1,0 +1,35 @@
+name: node_link_2
+description: A luxury LAN-based communication platform with role-based login
+publish_to: 'none'
+version: 2.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+  shared_preferences: ^2.2.2
+  network_info_plus: ^4.1.0
+  device_info_plus: ^9.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
+  
+  # Uncomment and add assets if needed
+  # assets:
+  #   - images/
+  
+  # Uncomment to add custom fonts
+  # fonts:
+  #   - family: Luxury
+  #     fonts:
+  #       - asset: fonts/Luxury-Regular.ttf
+  #       - asset: fonts/Luxury-Bold.ttf
+  #         weight: 700
