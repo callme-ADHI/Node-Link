@@ -1,442 +1,669 @@
-// services/admin_service.dart
+// screens/admin_direct_chat.dart (COMPLETE FIX - MESSAGE DISPLAY)
 import 'dart:async';
-// ignore: unused_import
-import 'dart:convert';
-import 'dart:developer' as dev;
+import 'package:flutter/material.dart';
 import '../models/node.dart';
-import '../storage/storage_helper.dart';
+import '../services/node_manager.dart' as service;
 
-/// Handles admin-specific operations like device management and MAC-to-name mapping
-/// Provides centralized control for network administration
-class AdminService {
-  static final AdminService _instance = AdminService._internal();
-  factory AdminService() => _instance;
-  AdminService._internal();
+/// Direct chat screen for admin to communicate with specific client via TCP
+class AdminDirectChat extends StatefulWidget {
+  final Node adminNode;
+  final Node clientNode;
 
-  // Storage helper for persistence
-  final StorageHelper _storage = StorageHelper();
+  const AdminDirectChat({
+    super.key,
+    required this.adminNode,
+    required this.clientNode,
+  });
 
-  // MAC address to display name mapping
-  final Map<String, String> _macToNameMapping = {};
+  @override
+  State<AdminDirectChat> createState() => _AdminDirectChatState();
+}
 
-  // Device management state
-  final Map<String, Node> _managedDevices = {};
-  final Set<String> _blockedDevices = {};
+class _AdminDirectChatState extends State<AdminDirectChat> {
+  final service.NodeManager _nodeManager = service.NodeManager.instance;
+  final TextEditingController _messageController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+  
+  final List<DirectMessage> _directMessages = [];
+  bool _isSending = false;
 
-  // Stream controllers for admin events
-  final _deviceAddedController = StreamController<Node>.broadcast();
-  final _deviceRemovedController = StreamController<String>.broadcast();
-  final _deviceRenamedController = StreamController<Node>.broadcast();
-  final _deviceBlockedController = StreamController<String>.broadcast();
+  StreamSubscription<service.DirectMessageDisplay>? _displaySubscription;
+  StreamSubscription<Map<String, dynamic>>? _rawSubscription;
 
-  // Getters for event streams
-  Stream<Node> get onDeviceAdded => _deviceAddedController.stream;
-  Stream<String> get onDeviceRemoved => _deviceRemovedController.stream;
-  Stream<Node> get onDeviceRenamed => _deviceRenamedController.stream;
-  Stream<String> get onDeviceBlocked => _deviceBlockedController.stream;
-
-  /// Initialize the admin service and load saved data
-  Future<void> initialize() async {
-    try {
-      await _loadMacToNameMapping();
-      await _loadManagedDevices();
-      await _loadBlockedDevices();
-
-      dev.log(
-        'AdminService initialized with ${_macToNameMapping.length} mapped devices',
-        name: 'AdminService',
-      );
-    } catch (e) {
-      dev.log('Error initializing AdminService: $e', name: 'AdminService');
-    }
+  @override
+  void initState() {
+    super.initState();
+    
+    print('════════════════════════════════════════');
+    print('AdminDirectChat initialized');
+    print('  Admin: ${widget.adminNode.displayName} (${widget.adminNode.macAddress})');
+    print('  Client: ${widget.clientNode.displayName} (${widget.clientNode.macAddress})');
+    print('════════════════════════════════════════');
+    
+    // Subscribe to BOTH streams for maximum reliability
+    _displaySubscription = _nodeManager.onDirectMessageDisplay.listen(_handleDirectMessageDisplay);
+    _rawSubscription = _nodeManager.onDirectMessage.listen(_handleRawMessage);
   }
 
-  /// Load MAC-to-name mapping from storage
-  Future<void> _loadMacToNameMapping() async {
-    try {
-      final mapping = await _storage.getMacToNameMapping();
-      _macToNameMapping.clear();
-      _macToNameMapping.addAll(mapping);
-    } catch (e) {
-      dev.log('Error loading MAC-to-name mapping: $e', name: 'AdminService');
-    }
-  }
-
-  /// Load managed devices from storage
-  Future<void> _loadManagedDevices() async {
-    try {
-      final devices = await _storage.getManagedDevices();
-      _managedDevices.clear();
-
-      for (final deviceData in devices) {
-        final node = Node.fromJson(deviceData);
-        _managedDevices[node.macAddress] = node;
-      }
-    } catch (e) {
-      dev.log('Error loading managed devices: $e', name: 'AdminService');
-    }
-  }
-
-  /// Load blocked devices from storage
-  Future<void> _loadBlockedDevices() async {
-    try {
-      final blocked = await _storage.getBlockedDevices();
-      _blockedDevices.clear();
-      _blockedDevices.addAll(blocked);
-    } catch (e) {
-      dev.log('Error loading blocked devices: $e', name: 'AdminService');
-    }
-  }
-
-  /// Save MAC-to-name mapping to storage
-  Future<void> _saveMacToNameMapping() async {
-    try {
-      await _storage.saveMacToNameMapping(_macToNameMapping);
-    } catch (e) {
-      dev.log('Error saving MAC-to-name mapping: $e', name: 'AdminService');
-    }
-  }
-
-  /// Save managed devices to storage
-  Future<void> _saveManagedDevices() async {
-    try {
-      final deviceList =
-          _managedDevices.values.map((node) => node.toJson()).toList();
-      await _storage.saveManagedDevices(deviceList);
-    } catch (e) {
-      dev.log('Error saving managed devices: $e', name: 'AdminService');
-    }
-  }
-
-  /// Save blocked devices to storage
-  Future<void> _saveBlockedDevices() async {
-    try {
-      await _storage.saveBlockedDevices(_blockedDevices.toList());
-    } catch (e) {
-      dev.log('Error saving blocked devices: $e', name: 'AdminService');
-    }
-  }
-
-  /// Assign or update a display name for a MAC address
-  Future<void> assignName(String macAddress, String displayName) async {
-    if (macAddress.isEmpty || displayName.isEmpty) return;
-
-    try {
-      final previousName = _macToNameMapping[macAddress];
-      _macToNameMapping[macAddress] = displayName;
-
-      // Update managed device if it exists
-      final managedDevice = _managedDevices[macAddress];
-      if (managedDevice != null) {
-        _managedDevices[macAddress] = managedDevice.copyWith(
-          displayName: displayName,
-          lastActive: DateTime.now(),
-        );
-        await _saveManagedDevices();
-        _deviceRenamedController.add(_managedDevices[macAddress]!);
-      }
-
-      await _saveMacToNameMapping();
-
-      dev.log(
-        'Assigned name "$displayName" to MAC $macAddress '
-        '(previous: ${previousName ?? 'none'})',
-        name: 'AdminService',
-      );
-    } catch (e) {
-      dev.log('Error assigning name: $e', name: 'AdminService');
-    }
-  }
-
-  /// Rename an existing node
-  Future<void> renameNode(String macAddress, String newDisplayName) async {
-    await assignName(macAddress, newDisplayName);
-  }
-
-  /// Get display name for a MAC address
-  String getDisplayName(String macAddress) {
-    return _macToNameMapping[macAddress] ?? 'Unknown Device';
-  }
-
-  /// Check if a MAC address has an assigned name
-  bool hasAssignedName(String macAddress) {
-    return _macToNameMapping.containsKey(macAddress);
-  }
-
-  /// Add a node to managed devices
-  Future<void> addManagedDevice(Node node) async {
-    try {
-      // Use assigned name if available
-      final displayName =
-          _macToNameMapping[node.macAddress] ?? node.displayName;
-
-      final managedNode = node.copyWith(
-        displayName: displayName,
-        lastActive: DateTime.now(),
-        isConnected: true,
-      );
-
-      _managedDevices[node.macAddress] = managedNode;
-
-      // Save assigned name
-      if (!_macToNameMapping.containsKey(node.macAddress)) {
-        _macToNameMapping[node.macAddress] = displayName;
-        await _saveMacToNameMapping();
-      }
-
-      await _saveManagedDevices();
-      _deviceAddedController.add(managedNode);
-
-      dev.log(
-        'Added managed device: ${managedNode.displayName} (${managedNode.macAddress})',
-        name: 'AdminService',
-      );
-    } catch (e) {
-      dev.log('Error adding managed device: $e', name: 'AdminService');
-    }
-  }
-
-  /// Remove a device from management
-  Future<void> removeNode(String macAddress) async {
-    try {
-      final removedNode = _managedDevices.remove(macAddress);
-
-      if (removedNode != null) {
-        // Keep the name mapping but mark as removed
-        await _saveManagedDevices();
-        _deviceRemovedController.add(macAddress);
-
-        dev.log('Removed device: ${removedNode.displayName} ($macAddress)',
-            name: 'AdminService');
-      }
-    } catch (e) {
-      dev.log('Error removing device: $e', name: 'AdminService');
-    }
-  }
-
-  /// Block a device from the network
-  Future<void> blockDevice(String macAddress) async {
-    try {
-      _blockedDevices.add(macAddress);
-
-      // Remove from managed devices if present
-      final blockedNode = _managedDevices.remove(macAddress);
-
-      await _saveBlockedDevices();
-      await _saveManagedDevices();
-
-      _deviceBlockedController.add(macAddress);
-
-      if (blockedNode != null) {
-        _deviceRemovedController.add(macAddress);
-      }
-
-      dev.log('Blocked device: $macAddress', name: 'AdminService');
-    } catch (e) {
-      dev.log('Error blocking device: $e', name: 'AdminService');
-    }
-  }
-
-  /// Unblock a device
-  Future<void> unblockDevice(String macAddress) async {
-    try {
-      _blockedDevices.remove(macAddress);
-      await _saveBlockedDevices();
-
-      dev.log('Unblocked device: $macAddress', name: 'AdminService');
-    } catch (e) {
-      dev.log('Error unblocking device: $e', name: 'AdminService');
-    }
-  }
-
-  /// Check if a device is blocked
-  bool isDeviceBlocked(String macAddress) {
-    return _blockedDevices.contains(macAddress);
-  }
-
-  /// Update node connection status
-  Future<void> updateNodeStatus(String macAddress, bool isConnected) async {
-    try {
-      final node = _managedDevices[macAddress];
-      if (node != null) {
-        _managedDevices[macAddress] = node.copyWith(
-          isConnected: isConnected,
-          lastActive: DateTime.now(),
-        );
-        await _saveManagedDevices();
-      }
-    } catch (e) {
-      dev.log('Error updating node status: $e', name: 'AdminService');
-    }
-  }
-
-  /// Get all managed devices
-  List<Node> getManagedDevices() {
-    return _managedDevices.values.toList();
-  }
-
-  /// Get connected managed devices
-  List<Node> getConnectedDevices() {
-    return _managedDevices.values.where((node) => node.isConnected).toList();
-  }
-
-  /// Get offline managed devices
-  List<Node> getOfflineDevices() {
-    return _managedDevices.values.where((node) => !node.isConnected).toList();
-  }
-
-  /// Get device by MAC address
-  Node? getDevice(String macAddress) {
-    return _managedDevices[macAddress];
-  }
-
-  /// Get all MAC-to-name mappings
-  Map<String, String> getAllMappings() {
-    return Map.from(_macToNameMapping);
-  }
-
-  /// Get blocked devices list
-  List<String> getBlockedDevices() {
-    return _blockedDevices.toList();
-  }
-
-  /// Clear all device mappings (admin reset)
-  Future<void> clearAllMappings() async {
-    try {
-      _macToNameMapping.clear();
-      _managedDevices.clear();
-      _blockedDevices.clear();
-
-      await _saveMacToNameMapping();
-      await _saveManagedDevices();
-      await _saveBlockedDevices();
-
-      dev.log('Cleared all device mappings', name: 'AdminService');
-    } catch (e) {
-      dev.log('Error clearing mappings: $e', name: 'AdminService');
-    }
-  }
-
-  /// Export device data for backup
-  Map<String, dynamic> exportDeviceData() {
-    return {
-      'macToNameMapping': _macToNameMapping,
-      'managedDevices': _managedDevices.map(
-        (key, value) => MapEntry(key, value.toJson()),
-      ),
-      'blockedDevices': _blockedDevices.toList(),
-      'exportDate': DateTime.now().toIso8601String(),
-      'version': '2.0.0',
-    };
-  }
-
-  /// Import device data from backup
-  Future<void> importDeviceData(Map<String, dynamic> data) async {
-    try {
-      // Clear existing data
-      _macToNameMapping.clear();
-      _managedDevices.clear();
-      _blockedDevices.clear();
-
-      // Import mappings
-      if (data['macToNameMapping'] != null) {
-        final mappings = Map<String, String>.from(data['macToNameMapping']);
-        _macToNameMapping.addAll(mappings);
-      }
-
-      // Import managed devices
-      if (data['managedDevices'] != null) {
-        final devices = Map<String, dynamic>.from(data['managedDevices']);
-        for (final entry in devices.entries) {
-          final node = Node.fromJson(entry.value);
-          _managedDevices[entry.key] = node;
-        }
-      }
-
-      // Import blocked devices
-      if (data['blockedDevices'] != null) {
-        final blocked = List<String>.from(data['blockedDevices']);
-        _blockedDevices.addAll(blocked);
-      }
-
-      // Save all imported data
-      await _saveMacToNameMapping();
-      await _saveManagedDevices();
-      await _saveBlockedDevices();
-
-      dev.log('Imported device data successfully', name: 'AdminService');
-    } catch (e) {
-      dev.log('Error importing device data: $e', name: 'AdminService');
-    }
-  }
-
-  /// Get device statistics
-  Map<String, int> getDeviceStatistics() {
-    return {
-      'total': _managedDevices.length,
-      'connected': _managedDevices.values.where((n) => n.isConnected).length,
-      'offline': _managedDevices.values.where((n) => !n.isConnected).length,
-      'blocked': _blockedDevices.length,
-      'mappings': _macToNameMapping.length,
-    };
-  }
-
-  /// Check network health
-  bool isNetworkHealthy() {
-    final stats = getDeviceStatistics();
-    final totalDevices = stats['total'] ?? 0;
-    final connectedDevices = stats['connected'] ?? 0;
-
-    if (totalDevices == 0) return true; // No devices to monitor
-
-    // Consider network healthy if at least 70% of devices are connected
-    final healthThreshold = (totalDevices * 0.7).ceil();
-    return connectedDevices >= healthThreshold;
-  }
-
-  /// Cleanup offline devices (remove devices offline for more than specified duration)
-  Future<void> cleanupOfflineDevices({
-    Duration offlineThreshold = const Duration(days: 7),
-  }) async {
-    try {
-      final now = DateTime.now();
-      final devicesToRemove = <String>[];
-
-      for (final entry in _managedDevices.entries) {
-        final node = entry.value;
-        if (!node.isConnected &&
-            now.difference(node.lastActive) > offlineThreshold) {
-          devicesToRemove.add(entry.key);
-        }
-      }
-
-      for (final macAddress in devicesToRemove) {
-        await removeNode(macAddress);
-      }
-
-      dev.log('Cleaned up ${devicesToRemove.length} offline devices',
-          name: 'AdminService');
-    } catch (e) {
-      dev.log('Error during cleanup: $e', name: 'AdminService');
-    }
-  }
-
-  /// Dispose of the service and clean up resources
+  @override
   void dispose() {
-    _deviceAddedController.close();
-    _deviceRemovedController.close();
-    _deviceRenamedController.close();
-    _deviceBlockedController.close();
+    _messageController.dispose();
+    _scrollController.dispose();
+    _displaySubscription?.cancel();
+    _rawSubscription?.cancel();
+    super.dispose();
   }
 
-  /// Get current admin session info
-  Map<String, dynamic> getAdminSessionInfo() {
-    final stats = getDeviceStatistics();
-    return {
-      'sessionStart': DateTime.now().toIso8601String(),
-      'deviceStatistics': stats,
-      'networkHealth': isNetworkHealthy(),
-      'adminVersion': '2.0.0',
-    };
+  /// Handle direct message display stream
+  void _handleDirectMessageDisplay(service.DirectMessageDisplay message) {
+    print('════════════════════════════════════════');
+    print('Display stream message received');
+    print('  From: ${message.senderName} (${message.fromNodeId})');
+    print('  To: ${message.toNodeId}');
+    print('  Content: ${message.content}');
+    print('  IsOwn: ${message.isOwn}');
+    print('  IsFromAdmin: ${message.isFromAdmin}');
+    
+    // Check if this message involves our current chat
+    final isForThisChat = 
+        (message.fromNodeId == widget.clientNode.macAddress && message.toNodeId == widget.adminNode.macAddress) ||
+        (message.fromNodeId == widget.adminNode.macAddress && message.toNodeId == widget.clientNode.macAddress);
+    
+    print('  Is for this chat: $isForThisChat');
+    print('════════════════════════════════════════');
+    
+    if (isForThisChat) {
+      setState(() {
+        _directMessages.add(DirectMessage(
+          content: message.content,
+          sender: message.senderName,
+          timestamp: message.timestamp,
+          isFromAdmin: message.isFromAdmin,
+          isOwn: message.isOwn,
+        ));
+      });
+      
+      _scrollToBottom();
+    }
   }
+
+  /// Handle raw message stream (fallback)
+  void _handleRawMessage(Map<String, dynamic> data) {
+    try {
+      final type = data['type'] as String?;
+      
+      // Only handle relevant message types
+      if (type != 'tcp_direct' && type != 'tcp_direct_to_admin') {
+        return;
+      }
+      
+      final content = data['content'] as String?;
+      final fromNodeId = data['from'] as String?;
+      final toNodeId = data['to'] as String?;
+      final senderName = data['senderName'] as String?;
+      final isAdmin = data['isAdmin'] as bool? ?? false;
+      final timestamp = data['timestamp'] as int?;
+      
+      print('════════════════════════════════════════');
+      print('Raw stream message received');
+      print('  Type: $type');
+      print('  From: $senderName ($fromNodeId)');
+      print('  To: $toNodeId');
+      print('  Content: $content');
+      
+      if (content == null || senderName == null) {
+        print('✗ Invalid message, missing required fields');
+        print('════════════════════════════════════════');
+        return;
+      }
+      
+      // Check if this message is for our chat
+      final isForThisChat = 
+          (fromNodeId == widget.clientNode.macAddress) ||
+          (toNodeId == widget.clientNode.macAddress);
+      
+      print('  Is for this chat: $isForThisChat');
+      print('════════════════════════════════════════');
+      
+      if (isForThisChat) {
+        // Check if we already have this message (avoid duplicates)
+        final isDuplicate = _directMessages.any((msg) => 
+          msg.content == content && 
+          msg.sender == senderName &&
+          msg.timestamp.millisecondsSinceEpoch == timestamp
+        );
+        
+        if (!isDuplicate) {
+          setState(() {
+            _directMessages.add(DirectMessage(
+              content: content,
+              sender: senderName,
+              timestamp: timestamp != null 
+                  ? DateTime.fromMillisecondsSinceEpoch(timestamp)
+                  : DateTime.now(),
+              isFromAdmin: isAdmin,
+              isOwn: fromNodeId == widget.adminNode.macAddress,
+            ));
+          });
+          
+          _scrollToBottom();
+        }
+      }
+    } catch (e) {
+      print('ERROR handling raw message: $e');
+    }
+  }
+
+  void _sendMessage() async {
+    final content = _messageController.text.trim();
+    if (content.isEmpty || _isSending) return;
+
+    setState(() {
+      _isSending = true;
+    });
+
+    _messageController.clear();
+
+    print('════════════════════════════════════════');
+    print('Sending direct message from admin');
+    print('  To: ${widget.clientNode.displayName} (${widget.clientNode.macAddress})');
+    print('  Content: "$content"');
+
+    try {
+      await _nodeManager.sendDirectMessage(
+        toNodeId: widget.clientNode.macAddress,
+        content: content,
+      );
+
+      print('✓ Message sent successfully');
+      print('════════════════════════════════════════');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Message sent'),
+            backgroundColor: Colors.green,
+            duration: Duration(seconds: 1),
+          ),
+        );
+      }
+
+      _scrollToBottom();
+    } catch (e) {
+      print('✗ ERROR sending message: $e');
+      print('════════════════════════════════════════');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to send: ${e.toString()}'),
+            backgroundColor: Colors.red,
+            action: SnackBarAction(
+              label: 'Retry',
+              textColor: Colors.white,
+              onPressed: () {
+                _messageController.text = content;
+              },
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSending = false;
+        });
+      }
+    }
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final tcpConnected = _nodeManager.isTcpConnected;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            CircleAvatar(
+              radius: 16,
+              backgroundColor: theme.colorScheme.primary,
+              child: Icon(
+                Icons.person,
+                size: 18,
+                color: theme.colorScheme.onPrimary,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.clientNode.displayName,
+                    style: const TextStyle(fontSize: 16),
+                  ),
+                  Row(
+                    children: [
+                      Icon(
+                        tcpConnected ? Icons.lock : Icons.lock_open,
+                        size: 12,
+                        color: tcpConnected ? Colors.green : Colors.orange,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        tcpConnected ? 'TCP Connected' : 'TCP Offline',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: tcpConnected ? Colors.green : Colors.orange,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.info_outline),
+            onPressed: _showChatInfo,
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.green.withOpacity(0.1),
+              border: Border(
+                bottom: BorderSide(
+                  color: Colors.green.withOpacity(0.2),
+                ),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.lock, color: Colors.green, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Private TCP conversation with ${widget.clientNode.displayName}',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                Text(
+                  '${_directMessages.length} messages',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: Colors.green,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _directMessages.isEmpty
+                ? _buildEmptyState(theme)
+                : _buildMessageList(theme),
+          ),
+          _buildMessageInput(theme, tcpConnected),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(ThemeData theme) {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            Icons.message_outlined,
+            size: 64,
+            color: theme.colorScheme.primary.withOpacity(0.5),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            'No messages yet',
+            style: theme.textTheme.titleMedium?.copyWith(
+              color: theme.textTheme.bodyMedium?.color?.withOpacity(0.7),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Start a private conversation with ${widget.clientNode.displayName}',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.textTheme.bodyMedium?.color?.withOpacity(0.5),
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessageList(ThemeData theme) {
+    return ListView.builder(
+      controller: _scrollController,
+      padding: const EdgeInsets.all(16),
+      itemCount: _directMessages.length,
+      itemBuilder: (context, index) {
+        final message = _directMessages[index];
+        return _buildMessageBubble(message, theme);
+      },
+    );
+  }
+
+  Widget _buildMessageBubble(DirectMessage message, ThemeData theme) {
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: message.isOwn
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
+        children: [
+          if (!message.isOwn) ...[
+            CircleAvatar(
+              radius: 16,
+              backgroundColor: theme.colorScheme.secondary,
+              child: Icon(
+                Icons.person,
+                size: 16,
+                color: theme.colorScheme.onSecondary,
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Flexible(
+            child: Column(
+              crossAxisAlignment: message.isOwn
+                  ? CrossAxisAlignment.end
+                  : CrossAxisAlignment.start,
+              children: [
+                if (!message.isOwn)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      message.sender,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.secondary,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: message.isOwn
+                          ? [
+                              theme.colorScheme.primary,
+                              theme.colorScheme.primary.withOpacity(0.8),
+                            ]
+                          : [
+                              theme.colorScheme.surface,
+                              theme.colorScheme.surface.withOpacity(0.9),
+                            ],
+                    ),
+                    borderRadius: BorderRadius.only(
+                      topLeft: const Radius.circular(18),
+                      topRight: const Radius.circular(18),
+                      bottomLeft: message.isOwn
+                          ? const Radius.circular(18)
+                          : const Radius.circular(4),
+                      bottomRight: message.isOwn
+                          ? const Radius.circular(4)
+                          : const Radius.circular(18),
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: message.isOwn
+                            ? theme.colorScheme.primary.withOpacity(0.3)
+                            : theme.colorScheme.shadow.withOpacity(0.1),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Text(
+                    message.content,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: message.isOwn
+                          ? theme.colorScheme.onPrimary
+                          : theme.textTheme.bodyMedium?.color,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _formatTime(message.timestamp),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.textTheme.bodyMedium?.color
+                        ?.withOpacity(0.5),
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (message.isOwn) ...[
+            const SizedBox(width: 8),
+            CircleAvatar(
+              radius: 16,
+              backgroundColor: theme.colorScheme.primary,
+              child: Icon(
+                Icons.admin_panel_settings,
+                size: 16,
+                color: theme.colorScheme.onPrimary,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessageInput(ThemeData theme, bool tcpConnected) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        border: Border(
+          top: BorderSide(
+            color: theme.colorScheme.primary.withOpacity(0.2),
+          ),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: theme.colorScheme.primary.withOpacity(0.1),
+            blurRadius: 8,
+            offset: const Offset(0, -2),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Container(
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surface,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: tcpConnected 
+                      ? theme.colorScheme.primary.withOpacity(0.2)
+                      : Colors.grey.withOpacity(0.2),
+                ),
+              ),
+              child: TextField(
+                controller: _messageController,
+                enabled: tcpConnected && !_isSending,
+                decoration: InputDecoration(
+                  hintText: tcpConnected 
+                      ? 'Type private message...' 
+                      : 'TCP connection required...',
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 12,
+                  ),
+                  prefixIcon: Icon(
+                    Icons.lock,
+                    color: tcpConnected ? Colors.green : Colors.grey,
+                  ),
+                ),
+                onSubmitted: (_) => _sendMessage(),
+                textCapitalization: TextCapitalization.sentences,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: (tcpConnected && !_isSending)
+                    ? [
+                        theme.colorScheme.primary,
+                        theme.colorScheme.primary.withOpacity(0.8),
+                      ]
+                    : [Colors.grey, Colors.grey.withOpacity(0.8)],
+              ),
+              shape: BoxShape.circle,
+              boxShadow: (tcpConnected && !_isSending)
+                  ? [
+                      BoxShadow(
+                        color: theme.colorScheme.primary.withOpacity(0.3),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ]
+                  : null,
+            ),
+            child: IconButton(
+              onPressed: (tcpConnected && !_isSending) ? _sendMessage : null,
+              icon: _isSending
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                      ),
+                    )
+                  : Icon(Icons.send, color: theme.colorScheme.onPrimary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showChatInfo() {
+    final theme = Theme.of(context);
+    final adminIp = _nodeManager.adminIp;
+    final ipMappings = _nodeManager.ipMappings;
+    final clientIp = ipMappings[widget.clientNode.macAddress];
+    
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Chat Information'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.person),
+              title: const Text('Client'),
+              subtitle: Text(widget.clientNode.displayName),
+              contentPadding: EdgeInsets.zero,
+            ),
+            ListTile(
+              leading: const Icon(Icons.fingerprint),
+              title: const Text('Client MAC'),
+              subtitle: Text(widget.clientNode.macAddress),
+              contentPadding: EdgeInsets.zero,
+            ),
+            if (clientIp != null)
+              ListTile(
+                leading: const Icon(Icons.language),
+                title: const Text('Client IP'),
+                subtitle: Text(clientIp),
+                contentPadding: EdgeInsets.zero,
+              ),
+            ListTile(
+              leading: Icon(
+                _nodeManager.isTcpConnected ? Icons.check_circle : Icons.error,
+                color: _nodeManager.isTcpConnected ? Colors.green : Colors.red,
+              ),
+              title: const Text('TCP Status'),
+              subtitle: Text(_nodeManager.isTcpConnected ? 'Connected' : 'Disconnected'),
+              contentPadding: EdgeInsets.zero,
+            ),
+            ListTile(
+              leading: const Icon(Icons.message),
+              title: const Text('Messages'),
+              subtitle: Text('${_directMessages.length} total'),
+              contentPadding: EdgeInsets.zero,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatTime(DateTime timestamp) {
+    final now = DateTime.now();
+    final difference = now.difference(timestamp);
+
+    if (difference.inMinutes < 1) {
+      return 'Just now';
+    } else if (difference.inHours < 1) {
+      return '${difference.inMinutes}m ago';
+    } else if (difference.inDays < 1) {
+      return '${timestamp.hour}:${timestamp.minute.toString().padLeft(2, '0')}';
+    } else {
+      return '${timestamp.day}/${timestamp.month} ${timestamp.hour}:${timestamp.minute.toString().padLeft(2, '0')}';
+    }
+  }
+}
+
+/// Represents a direct message in private chat
+class DirectMessage {
+  final String content;
+  final String sender;
+  final DateTime timestamp;
+  final bool isFromAdmin;
+  final bool isOwn;
+
+  const DirectMessage({
+    required this.content,
+    required this.sender,
+    required this.timestamp,
+    required this.isFromAdmin,
+    required this.isOwn,
+  });
 }
